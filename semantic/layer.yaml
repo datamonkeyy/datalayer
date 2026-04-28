@@ -1,0 +1,208 @@
+# ============================================================
+# SEMANTIC LAYER  —  Retail Analytics Prototype
+# This is the core "bespoke context map" Anand's product builds
+# for each client. It tells the LLM what things MEAN.
+# ============================================================
+
+database:
+  path: data/retail.db
+  dialect: sqlite
+
+# ── METRIC REGISTRY ─────────────────────────────────────────
+# Each metric has: a business definition, a canonical SQL
+# template, the grain it lives at, and any caveats the LLM
+# should surface when interpreting results.
+metrics:
+  revenue:
+    label: "Total Revenue"
+    definition: >
+      Sum of line_revenue from completed orders only. 
+      Returned and pending orders are excluded by default.
+      Finance defines revenue as net of returns, gross of discounts.
+    sql_template: >
+      SELECT SUM(oi.line_revenue)
+      FROM fct_order_items oi
+      JOIN fct_orders o ON oi.order_id = o.order_id
+      WHERE o.order_status = 'completed'
+    grain: order_item
+    caveats:
+      - "Always filter order_status = 'completed' unless user explicitly asks for gross"
+      - "Shipping cost is not included in revenue; it lives on fct_orders"
+
+  gross_margin:
+    label: "Gross Margin"
+    definition: >
+      Sum of line_margin / sum of line_revenue from completed orders.
+      Expressed as a percentage. Does not include operating overhead.
+    sql_template: >
+      SELECT ROUND(SUM(oi.line_margin) * 100.0 / SUM(oi.line_revenue), 2) AS gross_margin_pct
+      FROM fct_order_items oi
+      JOIN fct_orders o ON oi.order_id = o.order_id
+      WHERE o.order_status = 'completed'
+    grain: order_item
+    caveats:
+      - "This is gross margin only — does not include labour or overhead"
+      - "Private label products (is_private_label=1) typically show higher margins"
+
+  average_order_value:
+    label: "Average Order Value (AOV)"
+    definition: >
+      Total order amount divided by number of completed orders.
+      Calculated at order level, not order-item level.
+    sql_template: >
+      SELECT ROUND(AVG(total_amount), 2) AS aov
+      FROM fct_orders
+      WHERE order_status = 'completed'
+    grain: order
+    caveats:
+      - "AOV uses total_amount on fct_orders, not sum of line items (slight diff due to rounding)"
+
+  return_rate:
+    label: "Return Rate"
+    definition: >
+      Percentage of orders with status 'returned' out of all closed orders
+      (completed + returned). Pending orders are excluded from denominator.
+    sql_template: >
+      SELECT ROUND(
+        100.0 * SUM(CASE WHEN order_status='returned' THEN 1 ELSE 0 END) /
+        SUM(CASE WHEN order_status IN ('completed','returned') THEN 1 ELSE 0 END), 2
+      ) AS return_rate_pct
+      FROM fct_orders
+    grain: order
+
+  customer_churn_rate:
+    label: "Customer Churn Rate"
+    definition: >
+      Count of 'churn' events in fct_customer_events divided by distinct
+      active customers in the period. A customer is active if they placed
+      at least one completed order in the last 90 days.
+    sql_template: >
+      WITH active AS (
+        SELECT COUNT(DISTINCT customer_id) AS cnt
+        FROM fct_orders
+        WHERE order_status='completed'
+        AND order_date >= DATE('now', '-90 days')
+      ),
+      churned AS (
+        SELECT COUNT(DISTINCT customer_id) AS cnt
+        FROM fct_customer_events
+        WHERE event_type='churn'
+      )
+      SELECT ROUND(churned.cnt * 100.0 / active.cnt, 2) AS churn_rate_pct
+      FROM churned, active
+    grain: customer
+
+# ── RELATIONSHIP MAP ─────────────────────────────────────────
+# Defines how tables connect, at what grain, and common pitfalls.
+relationships:
+  - name: orders_to_items
+    left: fct_orders
+    right: fct_order_items
+    join: "fct_orders.order_id = fct_order_items.order_id"
+    cardinality: one_to_many
+    fanout_risk: high
+    note: >
+      Joining orders to items inflates order-level metrics (e.g. discount_amount)
+      by the number of line items. Always aggregate at item level or use a subquery.
+
+  - name: items_to_product
+    left: fct_order_items
+    right: dim_product
+    join: "fct_order_items.product_id = dim_product.product_id"
+    cardinality: many_to_one
+    fanout_risk: none
+
+  - name: orders_to_customer
+    left: fct_orders
+    right: dim_customer
+    join: "fct_orders.customer_id = dim_customer.customer_id"
+    cardinality: many_to_one
+    fanout_risk: none
+
+  - name: orders_to_store
+    left: fct_orders
+    right: dim_store
+    join: "fct_orders.store_id = dim_store.store_id"
+    cardinality: many_to_one
+    fanout_risk: none
+
+  - name: orders_to_date
+    left: fct_orders
+    right: dim_date
+    join: "fct_orders.order_date = dim_date.date_id"
+    cardinality: many_to_one
+    fanout_risk: none
+    note: "Use dim_date for any time-based breakdowns — it carries week/quarter/holiday flags"
+
+# ── BUSINESS GLOSSARY ────────────────────────────────────────
+# Term disambiguation so the LLM doesn't guess at ambiguous words.
+glossary:
+  sales:
+    maps_to: revenue
+    context: "When stakeholders say 'sales' they mean completed order revenue"
+
+  "active customer":
+    definition: "Customer with ≥1 completed order in the last 90 days"
+    table: fct_orders
+    filter: "order_status='completed' AND order_date >= DATE('now','-90 days')"
+
+  "private label":
+    definition: "Own-brand product (e.g. Woolworths Select). is_private_label=1 in dim_product"
+
+  region:
+    definition: "Australian state abbreviation: NSW, VIC, QLD, WA, SA"
+    note: "Region lives on both dim_customer and dim_store — clarify which is intended"
+
+  basket:
+    maps_to: average_order_value
+    context: "Retail shorthand for a single shopping transaction"
+
+  segment:
+    definition: "Customer segment: Consumer, Corporate, or SMB"
+    table: dim_customer
+    column: segment
+
+# ── DEEP-DIVE TEMPLATES ──────────────────────────────────────
+# Pre-built analytical patterns the LLM can call on demand.
+deepdives:
+  revenue_by_category:
+    description: "Revenue breakdown by product category with margin"
+    sql: >
+      SELECT p.category,
+             ROUND(SUM(oi.line_revenue),2) AS revenue,
+             ROUND(SUM(oi.line_margin)*100.0/SUM(oi.line_revenue),1) AS margin_pct,
+             COUNT(DISTINCT o.order_id) AS orders
+      FROM fct_order_items oi
+      JOIN fct_orders o ON oi.order_id=o.order_id
+      JOIN dim_product p ON oi.product_id=p.product_id
+      WHERE o.order_status='completed'
+      GROUP BY p.category
+      ORDER BY revenue DESC
+
+  cohort_revenue:
+    description: "Monthly revenue cohort by customer acquisition channel"
+    sql: >
+      SELECT strftime('%Y-%m', o.order_date) AS month,
+             c.acquisition_channel,
+             ROUND(SUM(oi.line_revenue),2) AS revenue,
+             COUNT(DISTINCT o.customer_id) AS unique_customers
+      FROM fct_orders o
+      JOIN fct_order_items oi ON o.order_id=oi.order_id
+      JOIN dim_customer c ON o.customer_id=c.customer_id
+      WHERE o.order_status='completed'
+      GROUP BY 1,2
+      ORDER BY 1,2
+
+  store_performance:
+    description: "Store-level revenue, AOV, and return rate"
+    sql: >
+      SELECT s.store_name, s.store_type, s.state,
+             ROUND(SUM(CASE WHEN o.order_status='completed' THEN oi.line_revenue ELSE 0 END),2) AS revenue,
+             ROUND(AVG(CASE WHEN o.order_status='completed' THEN o.total_amount END),2) AS aov,
+             ROUND(100.0*SUM(CASE WHEN o.order_status='returned' THEN 1 ELSE 0 END)/COUNT(*),1) AS return_rate_pct
+      FROM fct_orders o
+      JOIN fct_order_items oi ON o.order_id=oi.order_id
+      JOIN dim_store s ON o.store_id=s.store_id
+      GROUP BY s.store_id
+      ORDER BY revenue DESC
+      LIMIT 20
