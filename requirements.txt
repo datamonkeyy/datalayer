@@ -1,0 +1,6 @@
+anthropic
+plotly
+pyyaml
+streamlit
+pandas
+numpy
